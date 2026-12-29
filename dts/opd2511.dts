@@ -33,13 +33,13 @@
 	};
 
 	/*
-	 * Inherited 16 GB High-DDR DRAM span from sister OPD2513 (0x886000000..0xBF0600000;
-	 * 0x880000000..0x885FFFFFF is lcp_dare_region).
-	 * Must be updated for OPD2511 8 GB / 12 GB RAM variants or differing firmware reservations.
+	 * OPD2511 12 GB SKU adapted from sister OPD2513 16 GB baseline.
+	 * Reference span 0x886000000..0xBF0600000 scaled down to the 12 GB clean window
+	 * 0x8c0000000..0xaffe0000 (upper ~64 MiB kept as margin).
 	 */
-	memory@886000000 {
+	memory@8c0000000 {
 		device_type = "memory";
-		reg = <0x08 0x86000000 0x03 0x6a600000>;
+		reg = <0x08 0xc0000000 0x02 0x00000000>;
 	};
 
 	reserved-memory {

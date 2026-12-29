@@ -5,14 +5,14 @@ name = "opd2511"
 soc = "SM8850P"
 soc_source = "sm8850"
 os_profile = "macos-27.3-26C5035r"
-description = "OPPO Pad 5 Pro CN (OPD2511, SM8850P, 16 GB RAM baseline, 3392x2400)"
+description = "OPPO Pad 5 Pro CN (OPD2511, SM8850P, 12 GB RAM + 256 GB UFS, 3392x2400)"
 kit = "opd2511"
 
 [userdata]
 # Replace with the actual GPT entry named "unixnu" on your OPD2511 (256 GB / 512 GB UFS 4.1).
 # Kept at 0 until Phase 0/5 partitioning is verified on target OPD2511 hardware.
-first_lba = 0
-last_lba = 0
+first_lba = 36687872
+last_lba = 61853690
 lba_bytes = 4096
 
 [components]
@@ -56,6 +56,18 @@ archives = [
 extra_args = [
   "--root", "!com.apple.driver.AppleCredentialManager",
 ]
+
+[bootimg]
+# Compiled from dts/opd2511.dts into the work dir by the payload step; the boot
+# image embeds this dtb after BootShim + firmware volume.
+dtb = "../device-tree/hardware.dtb"
+
+[bootimg.image]
+# OPPO ABL replaces/ignores the ramdisk field on fastboot boot, so the UNXNFAT1
+# payload is appended to the kernel field (BootShim publishes a mailbox read by
+# the patched UniXNURamDiskDxe).
+embed_ramdisk_in_kernel = true
+ramdisk_compression = "uefi-chunks"
 
 [device_tree]
 source = "device:dts/opd2511.dts"
@@ -159,7 +171,7 @@ tool = "scripts/build-boot-runtime.py"
 target = "macos27"
 build = "26C5035r"
 data_seed_tool = "scripts/make-macos-data-seed.py"
-data_gib = 128
+data_gib = 64
 skip_setup = true
 boot_shims = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]

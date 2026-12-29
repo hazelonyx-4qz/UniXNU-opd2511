@@ -1,0 +1,434 @@
+name: build-opd2511-macos
+
+# Full image build for OPD2511 (OPPO Pad 5 Pro CN, SM8850P, 12 GB RAM + 256 GB UFS, macOS 27.3 26C5035r).
+# Runs on a GitHub Actions macOS 26 (arm64) runner, no local Mac needed:
+#   clone UniXNU core (recursive submodules) + SM8850 SoC feed + UniXNU-sheng + uefi-opd2511,
+#   inject the 5 proprietary firmware blobs (kept OUT of Git; base64 bundle secret/input),
+#   apply the 12 GB UEFI memory map fix + embedded-payload mailbox in BootShim,
+#   build Ath12kWifi kernel objects, the APFS Data seed (--init-data), kernel, UEFI firmware,
+#   payload, and pack boot.img / kernel.macho / package.manifest.json.
+#
+# Required repository secrets:
+#   UNIXNU_UNIQUE_CHIP_ID   device platform seed, 8 hex digits (ro.boot.chipid = 8819b527)
+#   UNIXNU_LAB_PASSWORD     initial macOS administrator password (ASCII) for the Data seed
+#   FIRMWARE_REPO           owner/name of a PRIVATE repo holding the 5 stock blobs
+#                           (gen80200_gmu.bin, gen80200_sqe.fw, gen80200_aqe.fw,
+#                            gen80200_zap.mbn, FW_NT36536_HUAXING.img; any paths)
+#   FIRMWARE_TOKEN          a fine-grained PAT with read-only "Contents" on FIRMWARE_REPO
+# The blobs are closed-source OPPO/Qualcomm firmware: never commit them to this public fork.
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: "UniXNU core branch/commit (default main; try 46e733132a52b16fb92f12802cfbe244814e6f2b if the patch series no longer applies)"
+        type: string
+        default: "main"
+      sheng_ref:
+        description: "UniXNU-sheng branch/commit"
+        type: string
+        default: "main"
+      soc_ref:
+        description: "UniXNU-sm8850-common branch/commit"
+        type: string
+        default: "main"
+      uefi_ref:
+        description: "uefi-opd2511 branch/commit"
+        type: string
+        default: "opd2511"
+      firmware_repo:
+        description: "PRIVATE firmware repo owner/name (overrides secret FIRMWARE_REPO)"
+        type: string
+        default: ""
+      firmware_ref:
+        description: "Firmware repo ref (branch/tag/commit)"
+        type: string
+        default: "main"
+      os:
+        description: "OS profile"
+        type: string
+        default: "macos-27"
+      runner:
+        description: "GitHub-hosted runner label"
+        type: string
+        default: "macos-26"
+      gpu_addon:
+        description: "Build the NativeMetal GPU addon (heavy; needs Rust + Mesa sources). Leave false for first boot."
+        type: boolean
+        default: false
+      allow_fw_mismatch:
+        description: "Accept GPU firmware blobs even if SHA-256 differs from the pinned value"
+        type: boolean
+        default: true
+      data_gib:
+        description: "Data (APFS) seed size in GiB (also sets userdata data_gib)"
+        type: string
+        default: "64"
+      build_userdata:
+        description: "Also build the userdata root image (large, ~16 GB)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-opd2511-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  images:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+      GITHUB_TOKEN: ${{ github.token }}
+      UNIXNU_IPSW_JOBS: "16"
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
+      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+      UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      UNIXNU_DATA_GIB: ${{ inputs.data_gib }}
+      ICELAND_ALLOW_FW_MISMATCH: ${{ inputs.allow_fw_mismatch && '1' || '0' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out device repository (this fork)
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out UniXNU core (with drivers/kits submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out SM8850 SoC feed
+        uses: actions/checkout@v4
+        with:
+          repository: Sunshineix/UniXNU-sm8850-common
+          ref: ${{ inputs.soc_ref }}
+          path: UniXNU-sm8850-common
+
+      - name: Check out shared Qualcomm drivers (UniXNU-sheng)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: ${{ inputs.sheng_ref }}
+          path: UniXNU-sheng
+          submodules: recursive
+
+      - name: Check out uefi-opd2511 (UEFI firmware sources, submodules initialized by unixnu)
+        uses: actions/checkout@v4
+        with:
+          repository: zhangxucheng018/uefi-opd2511
+          ref: ${{ inputs.uefi_ref }}
+          path: uefi-opd2511
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            for d in $(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V -r); do
+              if [ -d "$d/Contents/Developer" ]; then XCODE_DEV="$d/Contents/Developer"; break; fi
+            done
+          fi
+          if [ -z "$XCODE_DEV" ] && [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          "$XCODE_DEV/usr/bin/xcodebuild" -version || true
+          xcrun --sdk macosx --show-sdk-version || true
+
+      - name: Check the required secrets
+        run: |
+          if ! [[ "$UNIXNU_UNIQUE_CHIP_ID" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo '::error::Set repository secret UNIXNU_UNIQUE_CHIP_ID (8 hex digits, e.g. 8819b527).' >&2
+            exit 1
+          fi
+          if [ -z "$UNIXNU_LAB_PASSWORD" ] || [[ "$UNIXNU_LAB_PASSWORD" == *$'\n'* ]]; then
+            echo '::error::Set repository secret UNIXNU_LAB_PASSWORD (single-line ASCII macOS admin password for the Data seed).' >&2
+            exit 1
+          fi
+
+      - name: Check the core supports embedded payload transport
+        run: |
+          if grep -q "embed_ramdisk_in_kernel" UniXNU/scripts/unixnu/bootimg.py; then
+            echo "core bootimg supports embed_ramdisk_in_kernel"
+          else
+            echo '::error::This UniXNU core is too old for [bootimg.image] embed_ramdisk_in_kernel. Re-run with core_ref=main (or a recent commit).' >&2
+            exit 1
+          fi
+          if grep -q "0xA70FF000ULL" UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c; then
+            echo "core RamDiskDxe mailbox is 0xA70FF000 (matches the BootShim injection below)"
+          else
+            echo "::warning::core RamDiskDxe does not read mailbox 0xA70FF000; check UniXNURamDiskDxe.c and adjust the BootShim step."
+          fi
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang blacktop/tap/ipsw
+          {
+            echo "$HOME/.cargo/bin"
+            echo "/opt/homebrew/opt/bison/bin"
+          } >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          toolchain = Path('uefi-toolchain').resolve()
+          toolchain.mkdir()
+          for name in ('clang', 'llvm-lib', 'llvm-rc', 'lld-link'):
+              package = 'lld@22' if name == 'lld-link' else 'llvm@22'
+              (toolchain / name).symlink_to(Path('/opt/homebrew/opt') / package / 'bin' / name)
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              out.write('CLANG_BIN=' + str(toolchain) + '/\n')
+          PY
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+
+      - name: Drop clang warning flags removed in new Xcode
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          flags = ('-Wno-unnecessary-virtual-specifier', '-Wno-unused-but-set-global')
+          for root in (Path('UniXNU'), Path('UniXNU-sheng'), Path('device')):
+              for p in root.rglob('*'):
+                  if not p.is_file():
+                      continue
+                  if p.suffix not in ('.py', '.sh', '.toml', '.mk', '.txt', '.inc') and not p.name.endswith('_defconfig'):
+                      continue
+                  try:
+                      text = p.read_text(encoding='utf-8')
+                  except Exception:
+                      continue
+                  new = text
+                  for flag in flags:
+                      new = new.replace(flag, '')
+                  if new != text:
+                      p.write_text(new, encoding='utf-8')
+          print('clang flag strip done')
+          PY
+
+      - name: Inject the 5 proprietary firmware blobs from the private firmware repo
+        env:
+          FIRMWARE_TOKEN: ${{ secrets.FIRMWARE_TOKEN }}
+          SECRET_REPO: ${{ secrets.FIRMWARE_REPO }}
+          INPUT_REPO: ${{ inputs.firmware_repo }}
+        run: |
+          set -euo pipefail
+          REPO="${INPUT_REPO:-$SECRET_REPO}"
+          [ -n "$REPO" ] || { echo '::error::Set the FIRMWARE_REPO secret (or the firmware_repo input) to your private firmware repo owner/name.' >&2; exit 1; }
+          [ -n "$FIRMWARE_TOKEN" ] || { echo '::error::Set the FIRMWARE_TOKEN secret (pat with Contents:read on the private firmware repo).' >&2; exit 1; }
+          rm -rf "$RUNNER_TEMP/fwrepo" && mkdir -p "$RUNNER_TEMP/fwrepo"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$FIRMWARE_TOKEN" | base64)" \
+            clone --depth 1 --branch "${{ inputs.firmware_ref }}" "https://github.com/$REPO.git" "$RUNNER_TEMP/fwrepo"
+          mkdir -p device/.cache/firmware/gpu-fw device/.cache/firmware/touch-fw
+          pick() { local name="$1" dst="$2"; local src; src=$(find "$RUNNER_TEMP/fwrepo" -name "$name" -not -path '*/.git/*' | head -1); [ -n "$src" ] || { echo "::error::$name not found in $REPO" >&2; exit 1; }; cp "$src" "$dst"; }
+          pick gen80200_gmu.bin  device/.cache/firmware/gpu-fw/
+          pick gen80200_sqe.fw   device/.cache/firmware/gpu-fw/
+          pick gen80200_aqe.fw   device/.cache/firmware/gpu-fw/
+          pick gen80200_zap.mbn  device/.cache/firmware/gpu-fw/
+          pick FW_NT36536_HUAXING.img device/.cache/firmware/touch-fw/
+          ls -l device/.cache/firmware/gpu-fw device/.cache/firmware/touch-fw
+
+      - name: Lay out the workspace (checkouts + inputs) expected by the board package scripts
+        run: |
+          set -euo pipefail
+          WSROOT="$(dirname "$GITHUB_WORKSPACE")"
+          mkdir -p "$WSROOT/checkouts" "$WSROOT/inputs"
+          ln -sfn "$GITHUB_WORKSPACE/UniXNU" "$WSROOT/checkouts/UniXNU"
+          ln -sfn "$GITHUB_WORKSPACE/UniXNU-sheng" "$WSROOT/checkouts/UniXNU-sheng"
+          ln -sfn "$GITHUB_WORKSPACE/UniXNU-sm8850-common" "$WSROOT/checkouts/UniXNU-sm8850-common"
+          ln -sfn "$GITHUB_WORKSPACE/device" "$WSROOT/checkouts/UniXNU-iceland"
+          mkdir -p "$WSROOT/inputs/gpu-fw" "$WSROOT/inputs/touch-fw" "$GITHUB_WORKSPACE/inputs/gpu-fw" "$GITHUB_WORKSPACE/inputs/touch-fw"
+          cp device/.cache/firmware/gpu-fw/* "$WSROOT/inputs/gpu-fw/"
+          cp device/.cache/firmware/touch-fw/* "$WSROOT/inputs/touch-fw/"
+          cp device/.cache/firmware/gpu-fw/* "$GITHUB_WORKSPACE/inputs/gpu-fw/"
+          cp device/.cache/firmware/touch-fw/* "$GITHUB_WORKSPACE/inputs/touch-fw/"
+          echo "ICELAND_GPU_FW_DIR=$GITHUB_WORKSPACE/inputs/gpu-fw" >> "$GITHUB_ENV"
+
+      - name: Normalize UEFI sources and apply 12 GB / watchdog / mailbox fixes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # EDK2 BaseTools rejects a UTF-8 BOM; normalize CRLF too.
+          for root in (Path('uefi-opd2511/Platforms'), Path('uefi-opd2511/BootShim')):
+              if not root.is_dir():
+                  continue
+              for p in root.rglob('*'):
+                  if not p.is_file():
+                      continue
+                  data = p.read_bytes()
+                  new = data[3:] if data[:3] == bytes([0xEF, 0xBB, 0xBF]) else data
+                  new = new.replace(bytes([13, 10]), bytes([10]))
+                  if new != data:
+                      p.write_bytes(new)
+                      print('normalized:', p)
+
+          # 1) 12 GB MemoryMapLib High_RAM length: 16 GB length -> 12 GB unit end 0xAFFDBF000.
+          mm = next(Path('uefi-opd2511/Platforms').rglob('MemoryMapLib.c'), None)
+          if mm is None:
+              raise SystemExit('MemoryMapLib.c not found under uefi-opd2511/Platforms')
+          t = mm.read_bytes().decode('utf-8-sig').replace('\r\n', '\n')
+          if '0x33FDA0000ULL' in t:
+              t = t.replace('0x33FDA0000ULL', '0x23FDBF000ULL')
+              mm.write_text(t, encoding='utf-8')
+              print('MemoryMapLib High_RAM capped to 12GB:', mm)
+          elif '0x23FDBF000ULL' in t:
+              print('MemoryMapLib already 12GB:', mm)
+          else:
+              raise SystemExit(f'High_RAM length constant not found in {mm}')
+
+          # 2) Watchdog guardian timeout 25 s -> 120 s (OPD2511 slow UFS/init).
+          wd = next(Path('uefi-opd2511/Platforms').rglob('Opd2513UfsLogDxe.c'), None)
+          if wd is not None:
+              t = wd.read_bytes().decode('utf-8-sig').replace('\r\n', '\n')
+              t = t.replace('#define GUARDIAN_TIMEOUT_SEC    25ULL', '#define GUARDIAN_TIMEOUT_SEC    120ULL')
+              t = t.replace('TimerRelative, 250000000ULL', 'TimerRelative, 1200000000ULL')
+              wd.write_text(t, encoding='utf-8')
+              print('watchdog 120s:', wd)
+
+          # 3) BootShim: publish the embedded UNXNFAT1 payload at the mailbox the core
+          #    UniXNURamDiskDxe expects (0xA70FF000: magic, address, size in bytes).
+          #    The payload is appended right after FD by [bootimg.image] embed_ramdisk_in_kernel.
+          bs = Path('uefi-opd2511/BootShim/BootShim.S')
+          t = bs.read_bytes().decode('utf-8-sig').replace('\r\n', '\n')
+          if '0x314B44524E584E55' not in t:
+              anchor = '  /* Publish the copied instructions before executing them. */'
+              if anchor not in t:
+                  raise SystemExit('BootShim.S anchor not found')
+              inject = (
+                  '  /* Embedded payload mailbox (magic, address, size) for UniXNURamDiskDxe. */\n'
+                  '  ldr   x12, =FD_SIZE\n'
+                  '  add   x12, x1, x12\n'
+                  '  ldr   x13, =0xA70FF000\n'
+                  '  ldr   x14, =0x314B44524E584E55\n'
+                  '  str   x14, [x13]\n'
+                  '  str   x12, [x13, #8]\n'
+                  '  mov   x15, #0x0C800000\n'
+                  '  str   x15, [x13, #16]\n'
+                  '  dc    cvac, x13\n\n'
+              )
+              t = t.replace(anchor, inject + anchor)
+              bs.write_text(t, encoding='utf-8')
+              print('BootShim mailbox injected (0xA70FF000)')
+          else:
+              print('BootShim mailbox already present')
+          PY
+
+      - name: Toggle gpu_addon in board.toml for this run
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path('device/board.toml')
+          lines = p.read_text(encoding='utf-8').splitlines()
+          want = 'true' if os.environ.get('GPU_ADDON') == 'true' else 'false'
+          out, in_rt = [], False
+          for line in lines:
+              s = line.strip()
+              if s.startswith('['):
+                  in_rt = (s == '[payload.runtime]')
+              if in_rt and s.startswith('gpu_addon'):
+                  continue
+              out.append(line)
+          if want == 'true':
+              # default is true: just drop any gpu_addon key (already done)
+              pass
+          else:
+              # insert gpu_addon = false right after [payload.runtime]
+              for i, line in enumerate(out):
+                  if line.strip() == '[payload.runtime]':
+                      out.insert(i + 1, 'gpu_addon = false')
+                      break
+          p.write_text('\n'.join(out) + '\n', encoding='utf-8')
+          print('gpu_addon =', want)
+          PY
+        env:
+          GPU_ADDON: ${{ inputs.gpu_addon }}
+
+      - name: Fetch QcomIris Linux sources
+        run: python3 UniXNU-sheng/drivers/QcomIris/tools/fetch-sources.py
+
+      - name: Prepare UniXNU (defconfig + fetch feeds/IPSW members)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig opd2511_macos_defconfig -D ../device --os "${{ inputs.os }}"
+          ./unixnu fetch --os "${{ inputs.os }}"
+
+      - name: Build Ath12kWifi kernel objects
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/unixnu-out/opd2511"
+          PYTHONPATH="$PWD/UniXNU/scripts" UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.0 \
+            python3 UniXNU-sheng/scripts/build-ath12k-wifi.py UniXNU-sheng/drivers/Ath12kWifi \
+            "$HOME/unixnu-out/opd2511/ath12k-wifi-macos27"
+          ls "$HOME/unixnu-out/opd2511/ath12k-wifi-macos27"/*.o | wc -l
+          echo "ICELAND_ATH12K_OBJS_DIR=$HOME/unixnu-out/opd2511/ath12k-wifi-macos27" >> "$GITHUB_ENV"
+
+      - name: Build images (kernel + package + firmware + payload + boot.img)
+        id: build-images
+        working-directory: device
+        env:
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-opd2511
+        run: |
+          set -euo pipefail
+          bash -x scripts/package.sh --os "${{ inputs.os }}" --init-data --skip-setup --uefi ../uefi-opd2511
+
+      - name: Build userdata root (optional)
+        if: inputs.build_userdata
+        working-directory: UniXNU
+        run: ./unixnu build userdata --os "${{ inputs.os }}" -D ../device
+
+      - name: Stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          BOOT=$(find UniXNU/out/opd2511 -path '*/boot/boot.img' | head -1)
+          [ -n "$BOOT" ] || { echo '::error::boot.img was not produced' >&2; exit 1; }
+          target=$(dirname "$(dirname "$BOOT")")
+          echo "target=$target"
+          ls -la "$target" || true
+          cp "$target/boot/boot.img" artifacts/
+          cp "$target/boot/boot.json" artifacts/ 2>/dev/null || true
+          for f in payload/payload.img kernel/kernel.macho package.manifest.json runtime/data.dbr userdata/userdata-root.json; do
+            [ -f "$target/$f" ] && cp "$target/$f" artifacts/ || true
+          done
+          FD=$(find uefi-opd2511/Build -name 'SILICIUM_UEFI.fd' 2>/dev/null | head -1 || true)
+          [ -n "$FD" ] && cp "$FD" artifacts/ || true
+          ls -la artifacts
+          du -h artifacts/boot.img
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opd2511-images
+          path: artifacts/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2511-build-logs
+          path: |
+            UniXNU/out/opd2511/*/*/logs/*.log
+          retention-days: 3
+          if-no-files-found: ignore
