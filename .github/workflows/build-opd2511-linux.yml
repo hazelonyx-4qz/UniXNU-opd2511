@@ -121,6 +121,16 @@ jobs:
           ls -la UniXNU-sm8850-common/patches/xnu-12377/
           grep -n "ufshc\|ufsphy_mem" UniXNU-sm8850-common/dts/sm8850.dtsi | head -5
 
+      - name: Overlay the rebased OPD2511 device xnu-12377 patch series
+        run: |
+          set -euo pipefail
+          # Upstream arch patches moved pmap_bootstrap() and IOWorkLoop.cpp, and native-wifi-association-event.patch
+          # is now applied by arch:patches/xnu/series; overlay the rebased 4k-39bit-va / ptmf-workloop patches and
+          # the deduplicated series (pure text, no binaries).
+          cp -av device/device-patches/xnu-12377/. device/patches/xnu-12377/
+          ls -la device/patches/xnu-12377/ | head -8
+          grep -c . device/patches/xnu-12377/series
+
       - name: Check out shared Qualcomm drivers (UniXNU-sheng)
         uses: actions/checkout@v4
         with:
