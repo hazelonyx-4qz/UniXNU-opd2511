@@ -182,18 +182,24 @@ jobs:
         run: |
           set -euo pipefail
           brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang blacktop/tap/ipsw
+          BREW_PREFIX="$(brew --prefix)"
           {
             echo "$HOME/.cargo/bin"
-            echo "/opt/homebrew/opt/bison/bin"
+            echo "$BREW_PREFIX/opt/bison/bin"
+            echo "$BREW_PREFIX/opt/rustup/bin"
           } >> "$GITHUB_PATH"
           python3 - <<'PY'
           from pathlib import Path
-          import os
+          import os, subprocess
+          brew_prefix = subprocess.check_output(['brew', '--prefix'], text=True).strip()
           toolchain = Path('uefi-toolchain').resolve()
-          toolchain.mkdir()
+          toolchain.mkdir(exist_ok=True)
           for name in ('clang', 'llvm-lib', 'llvm-rc', 'lld-link'):
               package = 'lld@22' if name == 'lld-link' else 'llvm@22'
-              (toolchain / name).symlink_to(Path('/opt/homebrew/opt') / package / 'bin' / name)
+              link = toolchain / name
+              if link.exists() or link.is_symlink():
+                  link.unlink()
+              link.symlink_to(Path(brew_prefix) / 'opt' / package / 'bin' / name)
           with open(os.environ['GITHUB_ENV'], 'a') as out:
               out.write('CLANG_BIN=' + str(toolchain) + '/\n')
           PY
