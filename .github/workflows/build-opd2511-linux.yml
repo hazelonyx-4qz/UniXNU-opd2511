@@ -230,7 +230,13 @@ jobs:
                       p.write_bytes(new)
                       print('normalized:', p)
 
-          mm = next(Path('uefi-opd2511/Platforms').rglob('MemoryMapLib.c'), None)
+          def find_platform(name):
+              """The device platform's file first; rglob order differs between filesystems (other boards ship the same name)."""
+              exact = Path('uefi-opd2511/Platforms/OPPO/opd2511Pkg')
+              hit = next(exact.rglob(name), None) if exact.is_dir() else None
+              return hit if hit is not None else next(Path('uefi-opd2511/Platforms').rglob(name), None)
+
+          mm = find_platform('MemoryMapLib.c')
           if mm is None:
               raise SystemExit('MemoryMapLib.c not found under uefi-opd2511/Platforms')
           t = mm.read_bytes().decode('utf-8-sig').replace('\r\n', '\n')
@@ -243,7 +249,7 @@ jobs:
           else:
               raise SystemExit(f'High_RAM length constant not found in {mm}')
 
-          wd = next(Path('uefi-opd2511/Platforms').rglob('Opd2513UfsLogDxe.c'), None)
+          wd = find_platform('Opd2513UfsLogDxe.c')
           if wd is not None:
               t = wd.read_bytes().decode('utf-8-sig').replace('\r\n', '\n')
               t = t.replace('#define GUARDIAN_TIMEOUT_SEC    25ULL', '#define GUARDIAN_TIMEOUT_SEC    120ULL')
