@@ -113,7 +113,7 @@ index 944407c..0eccecb 100644
  const struct page_table_attr pmap_pt_attr_16k = {
  	.pta_level_info = pmap_table_level_info_16k,
  	.pta_root_level = PMAP_TT_L1_LEVEL,
-@@ -2318,10 +2389,14 @@ pmap_bootstrap(
+@@ -2318,7 +2389,14 @@ pmap_bootstrap(
  	 *	Initialize the kernel pmap.
  	 */
  #if ARM_PARAMETERIZED_PMAP
