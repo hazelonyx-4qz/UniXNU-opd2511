@@ -339,11 +339,15 @@ jobs:
             if curl -fL --retry 5 --retry-delay 3 -o deps/linux-7.0.14.tar.xz "$ATH12K_LINUX_URL"; then
               echo "$ATH12K_LINUX_SHA256  deps/linux-7.0.14.tar.xz" | sha256sum -c -
               tar -xJf deps/linux-7.0.14.tar.xz -C deps/linux --strip-components=1
-              echo "ATH12K_LINUX_ARCHIVE=1" >> "$GITHUB_ENV"
             else
               echo "::warning::kernel.org tarball unavailable; falling back to git sparse fetch"
-              rm -rf deps/linux
+              rm -rf deps/linux deps/linux-7.0.14.tar.xz
             fi
+          fi
+          if [ -f deps/linux-7.0.14.tar.xz ] && [ -f deps/linux/Makefile ]; then
+            # env files written to $GITHUB_ENV only apply to later steps; export in this shell too.
+            export ATH12K_LINUX_ARCHIVE=1
+            echo "ATH12K_LINUX_ARCHIVE=1" >> "$GITHUB_ENV"
           fi
           python3 tools/fetch-sources.py
           ls deps
