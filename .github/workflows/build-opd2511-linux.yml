@@ -1,0 +1,422 @@
+name: build-opd2511-linux
+
+# Linux (ubuntu-24.04) build of the OPD2511 macOS 27.3 artifacts that do not need macOS:
+#   kernel.macho (XNU arm64e + prelink against the IPSW KernelCache), package (EDK2 CLANGPDB),
+#   firmware (SILICIUM_UEFI.fd), the Ath12kWifi kernel objects and the hardware device tree.
+# Runs entirely on the free ubuntu-24.04 pool (never congested), using the toolchain built by
+# linux-toolchain.yml (/opt/unixnu-linux, cached as unixnu-linux-toolchain-llvm58c46bae-v1).
+# What still needs macOS (Data seed, runtime trust bundle, payload/boot.img) is done afterwards
+# by the macOS job, which consumes the artifacts of this run.
+#
+# Required repository secrets (same as build-opd2511-macos):
+#   UNIXNU_UNIQUE_CHIP_ID, UNIXNU_LAB_PASSWORD, FIRMWARE_REPO, FIRMWARE_TOKEN
+# The 5 proprietary firmware blobs stay in the private repo; they are never committed here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: "UniXNU core branch/commit"
+        type: string
+        default: "main"
+      sheng_ref:
+        description: "UniXNU-sheng branch/commit"
+        type: string
+        default: "main"
+      soc_ref:
+        description: "UniXNU-sm8850-common branch/commit"
+        type: string
+        default: "main"
+      uefi_ref:
+        description: "uefi-opd2511 branch/commit"
+        type: string
+        default: "opd2511"
+      firmware_repo:
+        description: "PRIVATE firmware repo owner/name (overrides secret FIRMWARE_REPO)"
+        type: string
+        default: ""
+      firmware_ref:
+        description: "Firmware repo ref (branch/tag/commit)"
+        type: string
+        default: "main"
+      os:
+        description: "OS profile"
+        type: string
+        default: "macos-27"
+      allow_fw_mismatch:
+        description: "Accept GPU firmware blobs even if SHA-256 differs from the pinned value"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-opd2511-linux-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  linux-artifacts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      UNIXNU_IPSW_JOBS: "16"
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
+      UNIXNU_TOOLCHAIN: /opt/unixnu-linux
+      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+      UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      ICELAND_ALLOW_FW_MISMATCH: ${{ inputs.allow_fw_mismatch && '1' || '0' }}
+      ATH12K_LINUX_URL: https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.0.14.tar.xz
+      ATH12K_LINUX_SHA256: de9999b784d2293f00d39c62d8f92a08ab8a54bc4e80ffd250a0c09cb07a0f98
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Restore the cached Linux toolchain to /opt/unixnu-linux
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/unixnu-linux-toolchain.tar.gz
+          key: unixnu-linux-toolchain-llvm58c46bae-v1
+          restore-keys: unixnu-linux-toolchain-llvm58c46bae-v1
+
+      - name: Unpack and verify the toolchain
+        run: |
+          set -euo pipefail
+          [ -f "$RUNNER_TEMP/unixnu-linux-toolchain.tar.gz" ] || { echo '::error::toolchain cache missed; run linux-toolchain.yml first' >&2; exit 1; }
+          sudo tar -C /opt -xzf "$RUNNER_TEMP/unixnu-linux-toolchain.tar.gz"
+          sudo chown -R "$(id -u):$(id -g)" /opt/unixnu-linux
+          ls -la /opt/unixnu-linux /opt/unixnu-linux/llvm/bin/clang /opt/unixnu-linux/CommandLineTools/usr/bin/ld \
+                 /opt/unixnu-linux/CommandLineTools/usr/libexec/migcom /opt/unixnu-linux/XcodeDefault.xctoolchain/usr/bin/iig \
+                 /opt/unixnu-linux/bin/lzfse
+
+      - name: Check out device repository (this fork)
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out UniXNU core (with drivers/kits submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out SM8850 SoC feed
+        uses: actions/checkout@v4
+        with:
+          repository: Sunshineix/UniXNU-sm8850-common
+          ref: ${{ inputs.soc_ref }}
+          path: UniXNU-sm8850-common
+
+      - name: Check out shared Qualcomm drivers (UniXNU-sheng)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: ${{ inputs.sheng_ref }}
+          path: UniXNU-sheng
+          submodules: recursive
+
+      - name: Check out uefi-opd2511 (UEFI firmware sources, submodules initialized by unixnu)
+        uses: actions/checkout@v4
+        with:
+          repository: zhangxucheng018/uefi-opd2511
+          ref: ${{ inputs.uefi_ref }}
+          path: uefi-opd2511
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install host packages and EDK II Python dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake ninja-build python3 python3-dev python3-pip xz-utils \
+            clang llvm lld llvm-dev libclang-dev libssl-dev zlib1g-dev libbsd-dev uuid-dev \
+            device-tree-compiler mtools bison flex unifdef tcsh bzip2 cpio rsync curl wget ca-certificates git patch
+          python3 -m pip install --disable-pip-version-check \
+            'edk2-pytool-library~=0.23.18' 'edk2-pytool-extensions~=0.31.4' \
+            'antlr4-python3-runtime==4.13.2' 'lcov-cobertura==2.1.1' 'regex==2026.11.23' \
+            'pygount==3.2.0' 'toml==0.10.2'
+
+      - name: Select the EDK II CLANGPDB tool directory and install the Linux shims
+        run: |
+          set -euo pipefail
+          LLVM_LIB=$(ls -d /usr/lib/llvm-18 2>/dev/null || ls -d /usr/lib/llvm-* | head -1)
+          echo "LLVM_LIB=$LLVM_LIB"
+          ls -l "$LLVM_LIB/bin/clang" "$LLVM_LIB/bin/lld-link" "$LLVM_LIB/bin/llvm-lib" "$LLVM_LIB/bin/llvm-rc"
+          mkdir -p uefi-toolchain
+          for name in clang lld-link llvm-lib llvm-rc; do
+            ln -sfn "$LLVM_LIB/bin/$name" "uefi-toolchain/$name"
+          done
+          echo "CLANG_BIN=$PWD/uefi-toolchain/" >> "$GITHUB_ENV"
+          sudo install -m 755 UniXNU/scripts/linux/xcrun UniXNU/scripts/linux/plutil UniXNU/scripts/linux/codesign /usr/bin/
+          echo "--- tool versions"
+          clang --version | head -1
+          ld.lld --version | head -1
+          llvm-nm --version | head -1
+          llvm-objcopy --version | head -1
+          dtc --version
+          xcrun --version
+          which mformat mcopy unifdef cmake ninja bison flex tcsh
+
+      - name: Check the required secrets and the core capabilities
+        run: |
+          if ! [[ "$UNIXNU_UNIQUE_CHIP_ID" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo '::error::Set repository secret UNIXNU_UNIQUE_CHIP_ID (8 hex digits, e.g. 8819b527).' >&2
+            exit 1
+          fi
+          grep -q "embed_ramdisk_in_kernel" UniXNU/scripts/unixnu/bootimg.py || { echo '::error::core too old for embed_ramdisk_in_kernel' >&2; exit 1; }
+          grep -q "0xA70FF000ULL" UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c || echo "::warning::core RamDiskDxe mailbox differs from 0xA70FF000"
+
+      - name: Inject the 5 proprietary firmware blobs from the private firmware repo
+        env:
+          FIRMWARE_TOKEN: ${{ secrets.FIRMWARE_TOKEN }}
+          SECRET_REPO: ${{ secrets.FIRMWARE_REPO }}
+          INPUT_REPO: ${{ inputs.firmware_repo }}
+        run: |
+          set -euo pipefail
+          REPO="${INPUT_REPO:-$SECRET_REPO}"
+          [ -n "$REPO" ] || { echo '::error::Set FIRMWARE_REPO secret (or firmware_repo input).' >&2; exit 1; }
+          [ -n "$FIRMWARE_TOKEN" ] || { echo '::error::Set FIRMWARE_TOKEN secret.' >&2; exit 1; }
+          rm -rf "$RUNNER_TEMP/fwrepo" && mkdir -p "$RUNNER_TEMP/fwrepo"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$FIRMWARE_TOKEN" | base64)" \
+            clone --depth 1 --branch "${{ inputs.firmware_ref }}" "https://github.com/$REPO.git" "$RUNNER_TEMP/fwrepo"
+          mkdir -p device/.cache/firmware/gpu-fw device/.cache/firmware/touch-fw
+          pick() { local name="$1" dst="$2"; local src; src=$(find "$RUNNER_TEMP/fwrepo" -name "$name" -not -path '*/.git/*' | head -1); [ -n "$src" ] || { echo "::error::$name not found in $REPO" >&2; exit 1; }; cp "$src" "$dst"; }
+          pick gen80200_gmu.bin  device/.cache/firmware/gpu-fw/
+          pick gen80200_sqe.fw   device/.cache/firmware/gpu-fw/
+          pick gen80200_aqe.fw   device/.cache/firmware/gpu-fw/
+          pick gen80200_zap.mbn  device/.cache/firmware/gpu-fw/
+          pick FW_NT36536_HUAXING.img device/.cache/firmware/touch-fw/
+          ls -l device/.cache/firmware/gpu-fw device/.cache/firmware/touch-fw
+
+      - name: Lay out the workspace (checkouts + inputs) expected by the board package scripts
+        run: |
+          set -euo pipefail
+          WSROOT="$(dirname "$GITHUB_WORKSPACE")"
+          mkdir -p "$WSROOT/checkouts" "$WSROOT/inputs"
+          ln -sfn "$GITHUB_WORKSPACE/UniXNU" "$WSROOT/checkouts/UniXNU"
+          ln -sfn "$GITHUB_WORKSPACE/UniXNU-sheng" "$WSROOT/checkouts/UniXNU-sheng"
+          ln -sfn "$GITHUB_WORKSPACE/UniXNU-sm8850-common" "$WSROOT/checkouts/UniXNU-sm8850-common"
+          ln -sfn "$GITHUB_WORKSPACE/device" "$WSROOT/checkouts/UniXNU-iceland"
+          mkdir -p "$WSROOT/inputs/gpu-fw" "$WSROOT/inputs/touch-fw" "$GITHUB_WORKSPACE/inputs/gpu-fw" "$GITHUB_WORKSPACE/inputs/touch-fw"
+          cp device/.cache/firmware/gpu-fw/* "$WSROOT/inputs/gpu-fw/"
+          cp device/.cache/firmware/touch-fw/* "$WSROOT/inputs/touch-fw/"
+          cp device/.cache/firmware/gpu-fw/* "$GITHUB_WORKSPACE/inputs/gpu-fw/"
+          cp device/.cache/firmware/touch-fw/* "$GITHUB_WORKSPACE/inputs/touch-fw/"
+          echo "ICELAND_GPU_FW_DIR=$GITHUB_WORKSPACE/inputs/gpu-fw" >> "$GITHUB_ENV"
+
+      - name: Normalize UEFI sources and apply 12 GB / watchdog / mailbox fixes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          for root in (Path('uefi-opd2511/Platforms'), Path('uefi-opd2511/BootShim')):
+              if not root.is_dir():
+                  continue
+              for p in root.rglob('*'):
+                  if not p.is_file():
+                      continue
+                  data = p.read_bytes()
+                  new = data[3:] if data[:3] == bytes([0xEF, 0xBB, 0xBF]) else data
+                  new = new.replace(bytes([13, 10]), bytes([10]))
+                  if new != data:
+                      p.write_bytes(new)
+                      print('normalized:', p)
+
+          mm = next(Path('uefi-opd2511/Platforms').rglob('MemoryMapLib.c'), None)
+          if mm is None:
+              raise SystemExit('MemoryMapLib.c not found under uefi-opd2511/Platforms')
+          t = mm.read_bytes().decode('utf-8-sig').replace('\r\n', '\n')
+          if '0x33FDA0000ULL' in t:
+              t = t.replace('0x33FDA0000ULL', '0x23FDBF000ULL')
+              mm.write_text(t, encoding='utf-8')
+              print('MemoryMapLib High_RAM capped to 12GB:', mm)
+          elif '0x23FDBF000ULL' in t:
+              print('MemoryMapLib already 12GB:', mm)
+          else:
+              raise SystemExit(f'High_RAM length constant not found in {mm}')
+
+          wd = next(Path('uefi-opd2511/Platforms').rglob('Opd2513UfsLogDxe.c'), None)
+          if wd is not None:
+              t = wd.read_bytes().decode('utf-8-sig').replace('\r\n', '\n')
+              t = t.replace('#define GUARDIAN_TIMEOUT_SEC    25ULL', '#define GUARDIAN_TIMEOUT_SEC    120ULL')
+              t = t.replace('TimerRelative, 250000000ULL', 'TimerRelative, 1200000000ULL')
+              wd.write_text(t, encoding='utf-8')
+              print('watchdog 120s:', wd)
+
+          bs = Path('uefi-opd2511/BootShim/BootShim.S')
+          t = bs.read_bytes().decode('utf-8-sig').replace('\r\n', '\n')
+          if '0x314B44524E584E55' not in t:
+              anchor = '  /* Publish the copied instructions before executing them. */'
+              if anchor not in t:
+                  raise SystemExit('BootShim.S anchor not found')
+              inject = (
+                  '  /* Embedded payload mailbox (magic, address, size) for UniXNURamDiskDxe. */\n'
+                  '  ldr   x12, =FD_SIZE\n'
+                  '  add   x12, x1, x12\n'
+                  '  ldr   x13, =0xA70FF000\n'
+                  '  ldr   x14, =0x314B44524E584E55\n'
+                  '  str   x14, [x13]\n'
+                  '  str   x12, [x13, #8]\n'
+                  '  mov   x15, #0x0C800000\n'
+                  '  str   x15, [x13, #16]\n'
+                  '  dc    cvac, x13\n\n'
+              )
+              t = t.replace(anchor, inject + anchor)
+              bs.write_text(t, encoding='utf-8')
+              print('BootShim mailbox injected (0xA70FF000)')
+          else:
+              print('BootShim mailbox already present')
+          PY
+
+      - name: Force gpu_addon = false for this run
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('device/board.toml')
+          lines = p.read_text(encoding='utf-8').splitlines()
+          out, in_rt = [], False
+          for line in lines:
+              s = line.strip()
+              if s.startswith('['):
+                  in_rt = (s == '[payload.runtime]')
+              if in_rt and s.startswith('gpu_addon'):
+                  continue
+              out.append(line)
+          for i, line in enumerate(out):
+              if line.strip() == '[payload.runtime]':
+                  out.insert(i + 1, 'gpu_addon = false')
+                  break
+          p.write_text('\n'.join(out) + '\n', encoding='utf-8')
+          print('gpu_addon = false')
+          PY
+
+      - name: Apply the Linux arm64e compatibility patches
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/device/linux-patches"
+          ls -l "$P"
+          git -C UniXNU config core.autocrlf false
+          git -C UniXNU apply --check "$P/unixnu-linux-arm64e.patch"
+          git -C UniXNU apply "$P/unixnu-linux-arm64e.patch"
+          git -C UniXNU apply --check --include=scripts/linux/prepare-xnu.py "$P/opd2511_unixnu_linux_compat.patch"
+          git -C UniXNU apply --include=scripts/linux/prepare-xnu.py "$P/opd2511_unixnu_linux_compat.patch"
+          install -m 755 "$P/iig-pac-wrap.sh" UniXNU/scripts/linux/iig-pac-wrap.sh
+          git -C UniXNU status --porcelain
+          git -C UniXNU-sheng config core.autocrlf false
+          git -C UniXNU-sheng apply --check --include=scripts/build-ath12k-wifi.py "$P/unixnu-sheng-ath12k-linux-adapt.patch"
+          git -C UniXNU-sheng apply --include=scripts/build-ath12k-wifi.py "$P/unixnu-sheng-ath12k-linux-adapt.patch"
+          git -C UniXNU-sheng status --porcelain -- scripts/build-ath12k-wifi.py
+          git -C UniXNU-sheng/drivers/Ath12kWifi config core.autocrlf false
+          git -C UniXNU-sheng/drivers/Ath12kWifi apply --check --include=tools/fetch-sources.py --include=tools/apply-ath12k-patches.py "$P/unixnu-sheng-ath12k-linux-adapt.patch"
+          git -C UniXNU-sheng/drivers/Ath12kWifi apply --include=tools/fetch-sources.py --include=tools/apply-ath12k-patches.py "$P/unixnu-sheng-ath12k-linux-adapt.patch"
+          git -C UniXNU-sheng/drivers/Ath12kWifi status --porcelain -- tools
+
+      - name: Fetch QcomIris Linux sources
+        run: python3 UniXNU-sheng/drivers/QcomIris/tools/fetch-sources.py
+
+      - name: Prepare pinned Ath12kWifi sources (Linux 7.0.14 archive + wpa_supplicant 2.12)
+        working-directory: UniXNU-sheng/drivers/Ath12kWifi
+        run: |
+          set -euo pipefail
+          mkdir -p deps
+          if [ ! -d deps/linux ] || [ ! -f deps/linux/Makefile ]; then
+            rm -rf deps/linux deps/linux-7.0.14.tar.xz
+            mkdir -p deps/linux
+            if curl -fL --retry 5 --retry-delay 3 -o deps/linux-7.0.14.tar.xz "$ATH12K_LINUX_URL"; then
+              echo "$ATH12K_LINUX_SHA256  deps/linux-7.0.14.tar.xz" | sha256sum -c -
+              tar -xJf deps/linux-7.0.14.tar.xz -C deps/linux --strip-components=1
+              echo "ATH12K_LINUX_ARCHIVE=1" >> "$GITHUB_ENV"
+            else
+              echo "::warning::kernel.org tarball unavailable; falling back to git sparse fetch"
+              rm -rf deps/linux
+            fi
+          fi
+          python3 tools/fetch-sources.py
+          ls deps
+
+      - name: Build Ath12kWifi kernel objects
+        env:
+          ATH12K_SKIP_FETCH: "1"
+          ATH12K_CLANG: /opt/unixnu-linux/llvm/bin/clang
+          ATH12K_LLVM_BIN: /usr/bin
+          PYTHONPATH: ${{ github.workspace }}/UniXNU/scripts
+          UNIXNU_XNU_ARCH: arm64e
+          UNIXNU_IOS_VERSION: "27.0"
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/unixnu-out/opd2511"
+          python3 UniXNU-sheng/scripts/build-ath12k-wifi.py UniXNU-sheng/drivers/Ath12kWifi \
+            "$HOME/unixnu-out/opd2511/ath12k-wifi-macos27"
+          ls "$HOME/unixnu-out/opd2511/ath12k-wifi-macos27"/*.o | wc -l
+          echo "ICELAND_ATH12K_OBJS_DIR=$HOME/unixnu-out/opd2511/ath12k-wifi-macos27" >> "$GITHUB_ENV"
+
+      - name: Prepare UniXNU (defconfig)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig opd2511_macos_defconfig -D ../device --os "${{ inputs.os }}"
+
+      - name: Build kernel + package + firmware on Linux
+        id: build-linux
+        working-directory: UniXNU
+        env:
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-opd2511
+          JOBS: 4
+        run: |
+          set -euo pipefail
+          ./unixnu build kernel package firmware --os "${{ inputs.os }}" -D ../device --uefi ../uefi-opd2511
+
+      - name: Stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          KERNEL=$(find UniXNU/out/opd2511 -path '*/kernel/kernel.macho' | head -1)
+          [ -n "$KERNEL" ] || { echo '::error::kernel.macho was not produced' >&2; exit 1; }
+          target=$(dirname "$(dirname "$KERNEL")")
+          echo "target=$target"
+          ls -la "$target" "$target/kernel" "$target/logs" 2>/dev/null || true
+          cp "$target/kernel/kernel.macho" artifacts/
+          cp "$target/kernel/kernel.macho.json" artifacts/ 2>/dev/null || true
+          [ -f "$target/package.manifest.json" ] && cp "$target/package.manifest.json" artifacts/ || true
+          [ -f "$target/xnu-inputs.json" ] && cp "$target/xnu-inputs.json" artifacts/ || true
+          FD=$(find uefi-opd2511/Build -name 'SILICIUM_UEFI.fd' 2>/dev/null | head -1 || true)
+          [ -n "$FD" ] && cp "$FD" artifacts/ || { echo '::error::SILICIUM_UEFI.fd was not produced' >&2; exit 1; }
+          OBJS="$HOME/unixnu-out/opd2511/ath12k-wifi-macos27"
+          if [ -d "$OBJS" ]; then
+            tar -C "$OBJS" -czf artifacts/ath12k-wifi-macos27.tar.gz .
+          fi
+          # hardware device tree (the payload step compiles it too; build it here for the macOS job)
+          if dtc -I dts -O dtb -o artifacts/hardware.dtb \
+               -i "$GITHUB_WORKSPACE/UniXNU-sm8850-common/dts" device/dts/opd2511.dts > artifacts/dtc.log 2>&1; then
+            echo "hardware.dtb built"
+          else
+            echo "::warning::dtc failed; see dtc.log"
+          fi
+          ls -la artifacts
+          du -h artifacts/* 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opd2511-linux-artifacts
+          path: artifacts/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2511-linux-logs
+          path: |
+            UniXNU/out/opd2511/*/*/logs/*.log
+            UniXNU/out/opd2511/*/*/kernel/*.json
+          retention-days: 7
+          if-no-files-found: ignore
