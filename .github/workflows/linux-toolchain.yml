@@ -69,7 +69,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/unixnu-linux-toolchain.tar.gz
-          key: unixnu-linux-toolchain-${{ github.sha }}
+          key: unixnu-linux-toolchain-llvm58c46bae-v1
 
       - uses: actions/upload-artifact@v4
         with:
