@@ -110,6 +110,17 @@ jobs:
           ref: ${{ inputs.soc_ref }}
           path: UniXNU-sm8850-common
 
+      - name: Overlay the OPD2511 SM8850P SoC feed files (dtsi, config, xnu-12377 patch series)
+        run: |
+          set -euo pipefail
+          # The public SoC skeleton only ships patches/xnu/series and labels ufs/ufsphy;
+          # the OPD2511 device tree and board.toml need the 12GB/256GB SoC feed with
+          # patches/xnu-12377/series (sheng-platform-power + ptrauth-string-discriminator)
+          # and the ufsphy_mem/ufshc labels. Pure text, no binaries.
+          cp -av device/soc-overlay/. UniXNU-sm8850-common/
+          ls -la UniXNU-sm8850-common/patches/xnu-12377/
+          grep -n "ufshc\|ufsphy_mem" UniXNU-sm8850-common/dts/sm8850.dtsi | head -5
+
       - name: Check out shared Qualcomm drivers (UniXNU-sheng)
         uses: actions/checkout@v4
         with:
