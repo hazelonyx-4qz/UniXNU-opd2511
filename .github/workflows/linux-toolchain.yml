@@ -1,0 +1,74 @@
+name: linux-toolchain
+
+# Builds the Linux kernel toolchain of UniXNU (scripts/linux/setup-toolchain.py):
+#   patched clang (__builtin_xnu_type_*), cctools-port ld64-956.6 + Mach-O tools,
+#   migcom (bootstrap_cmds-138), iig-port, lzfse, libdispatch, xcrun/plutil/codesign shims.
+# Runs on a free ubuntu-24.04 runner (never congested, unlike the macOS arm64 pool).
+# The result is uploaded as the artifact "unixnu-linux-toolchain" for build-opd2511-linux.yml.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-toolchain-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out UniXNU core (scripts/linux)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+          sparse-checkout: |
+            scripts/linux
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Show host info
+        run: |
+          uname -a
+          nproc
+          free -h
+          df -h /
+
+      - name: Build the Linux toolchain into /opt/unixnu-linux
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          ls -la scripts/linux
+          sudo -E python3 scripts/linux/setup-toolchain.py /opt/unixnu-linux -j "$(nproc)"
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          ls -la /opt/unixnu-linux /opt/unixnu-linux/llvm/bin/clang /opt/unixnu-linux/CommandLineTools/usr/bin/ld \
+                 /opt/unixnu-linux/CommandLineTools/usr/libexec/migcom /opt/unixnu-linux/XcodeDefault.xctoolchain/usr/bin/iig \
+                 /opt/unixnu-linux/bin/lzfse /usr/bin/xcrun
+          printf '#if __has_builtin(__builtin_xnu_type_summary)\nok\n#endif\n' | /opt/unixnu-linux/llvm/bin/clang -E -x c - -target arm64e-apple-macos26.0 | tail -1
+
+      - name: Pack the toolchain
+        run: |
+          set -euo pipefail
+          sudo tar -C /opt -czf "$RUNNER_TEMP/unixnu-linux-toolchain.tar.gz" unixnu-linux
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/unixnu-linux-toolchain.tar.gz"
+          ls -lh "$RUNNER_TEMP/unixnu-linux-toolchain.tar.gz"
+          echo "TOOLCHAIN_SHA256=$(sha256sum "$RUNNER_TEMP/unixnu-linux-toolchain.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-linux-toolchain
+          path: ${{ runner.temp }}/unixnu-linux-toolchain.tar.gz
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
