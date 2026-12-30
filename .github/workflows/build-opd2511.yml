@@ -73,7 +73,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-opd2511-macos-${{ github.ref }}
+  # One queue slot per dispatch: several runs may wait for a runner at once
+  # (the free arm64 pool drops queued jobs), so do not serialize them.
+  group: build-opd2511-macos-${{ github.ref }}-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
