@@ -47,7 +47,7 @@ jobs:
           set -euo pipefail
           cd UniXNU
           ls -la scripts/linux
-          sudo -E python3 scripts/linux/setup-toolchain.py /opt/unixnu-linux -j "$(nproc)"
+          sudo -E "$(command -v python3)" scripts/linux/setup-toolchain.py /opt/unixnu-linux -j "$(nproc)"
 
       - name: Verify toolchain
         run: |
@@ -64,6 +64,12 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/unixnu-linux-toolchain.tar.gz"
           ls -lh "$RUNNER_TEMP/unixnu-linux-toolchain.tar.gz"
           echo "TOOLCHAIN_SHA256=$(sha256sum "$RUNNER_TEMP/unixnu-linux-toolchain.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Cache the toolchain (restored by build-opd2511-linux.yml)
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/unixnu-linux-toolchain.tar.gz
+          key: unixnu-linux-toolchain-${{ github.sha }}
 
       - uses: actions/upload-artifact@v4
         with:
