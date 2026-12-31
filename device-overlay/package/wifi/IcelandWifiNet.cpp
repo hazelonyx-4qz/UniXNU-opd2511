@@ -270,10 +270,10 @@ void visible_status(nw_wifi_status &st) {
 }
 
 // ---- what the module tells us ----
-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
+void on_scan_done(int success) { (void)success; __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
-void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
+void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(1); }
 void on_connect_done(int result) {
   if (!gPower || gLinkSuppressed) {
     log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
@@ -500,7 +500,8 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
 void on_rx(const uint8_t *eth, size_t length) { on_rx_packet(const_cast<uint8_t *>(eth), length, flat_read); }
 const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update,
-                                        nullptr /* rx_packet_ex: optional HW-checksum RX callback, unused on this board */ };
+                                        nullptr /* rx_packet_ex: optional HW-checksum RX callback, unused on this board */,
+                                        nullptr /* scan_cache_updated: optional held-BSS refresh callback, unused here */ };
 
 // ---- the interface ----
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
