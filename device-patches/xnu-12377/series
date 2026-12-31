@@ -13,7 +13,7 @@ iceland-dynamic-unixnu-gpt.patch
 iceland-bootb-switch.patch
 iceland-pm-lowpowermode.patch
 iceland-shutdown-watchdog.patch
-iceland-ccidx-cache-info.patch
+# iceland-ccidx-cache-info.patch removed: upstream arm64-ccidx-cache-info.patch already decodes FEAT_CCIDX in do_cacheid() (same ID_AA64MMFR2_EL1.CCIDX gate)
 iceland-edge-prefer-p-cluster.patch
 iceland-armv8-crypto-ext.patch
 iceland-vm16k.patch
