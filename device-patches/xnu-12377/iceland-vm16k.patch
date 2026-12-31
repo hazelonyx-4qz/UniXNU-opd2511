@@ -1,0 +1,277 @@
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 434a6fe..ffabc87 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -800,7 +800,7 @@ load_machfile(
+ 	int vm_map_pageshift = PAGE_SHIFT;
+ #if defined(__arm64__)
+ 	if (result->is_64bit_addr) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ 		vm_map_pageshift = FOURK_PAGE_SHIFT;
+ #else
+ 		/* enforce 16KB alignment of VM map entries */
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 7a34974..377e6dd 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -107,6 +107,9 @@ static void ubc_cs_free(struct ubc_info *uip);
+ static boolean_t ubc_cs_supports_multilevel_hash(struct cs_blob *blob);
+ static kern_return_t ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob);
+ #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
++#if ICELAND_VM16K
++#error "Disable XNU_NATIVE_CS_HASH_CACHE for Iceland VM16K"
++#endif
+ static int cs_native4k_prepare(vnode_t vp, struct cs_blob *blob);
+ static int cs_native4k_prepare_measured(vnode_t vp, struct cs_blob *blob, bool image_activation);
+ static void cs_native4k_forget(struct cs_blob *blob);
+@@ -6802,6 +6805,7 @@ cs_native4k_lazy_count(__unused unsigned int counter)
+ #endif
+ static boolean_t
+ cs_validate_hash(
++	struct vnode            *vp,
+ 	struct cs_blob          *blobs,
+ 	memory_object_t         pager,
+ 	memory_object_offset_t  page_offset,
+@@ -6959,7 +6963,7 @@ cs_validate_hash(
+ 
+ 				hashtype->cs_init(&partialctx);
+ 				cs_text_fixup_hash(
+-				    pager != NULL ? vnode_pager_lookup_vnode(pager) : blob->csb_vnode,
++				    vp != NULL ? vp : (pager != NULL ? vnode_pager_lookup_vnode(pager) : blob->csb_vnode),
+ 				    page_offset + i, partial_data, partial_size, hashtype, &partialctx);
+ 				hashtype->cs_final(partial_digest, &partialctx);
+ 
+@@ -6970,7 +6974,7 @@ cs_validate_hash(
+ 			}
+ 		} else {
+ 			cs_text_fixup_hash(
+-			    pager != NULL ? vnode_pager_lookup_vnode(pager) : blob->csb_vnode,
++			    vp != NULL ? vp : (pager != NULL ? vnode_pager_lookup_vnode(pager) : blob->csb_vnode),
+ 			    page_offset, data, size, hashtype, &mdctx);
+ 		}
+ 		hashtype->cs_final(actual_hash, &mdctx);
+@@ -7435,7 +7439,8 @@ cs_validate_range(
+ 		boolean_t subrange_validated;
+ 		vm_size_t bytes_processed = 0;
+ 
+-		subrange_validated = cs_validate_hash(blobs,
++		subrange_validated = cs_validate_hash(vp,
++		    blobs,
+ 		    pager,
+ 		    page_offset + offset_in_range,
+ 		    (const void *)((const char *)data + offset_in_range),
+@@ -7522,7 +7527,8 @@ cs_validate_page(
+ 		vm_size_t bytes_processed = 0;
+ 		int sub_bit;
+ 
+-		subrange_validated = cs_validate_hash(blobs,
++		subrange_validated = cs_validate_hash(vp,
++		    blobs,
+ 		    pager,
+ 		    page_offset + offset_in_page,
+ 		    (const void *)((const char *)data + offset_in_page),
+diff --git a/bsd/miscfs/mockfs/mockfs_vnops.c b/bsd/miscfs/mockfs/mockfs_vnops.c
+index e5f74d4..f209079 100644
+--- a/bsd/miscfs/mockfs/mockfs_vnops.c
++++ b/bsd/miscfs/mockfs/mockfs_vnops.c
+@@ -408,7 +408,11 @@ mockfs_blockmap(struct vnop_blockmap_args * ap)
+ 		}
+ 		*bpn = (fsnode->backing_offset + foffset) / blksize;
+ 		/* File metadata is exact; block I/O may include allocated zero padding. */
++#if ICELAND_VM16K
++		*run = ((fsnode->size + PAGE_MASK) & ~(uint64_t)PAGE_MASK) - foffset;
++#else
+ 		*run = ((fsnode->size + 4095) & ~4095ULL) - foffset;
++#endif
+ 
+ 		if (ap->a_size > *run) {
+ 			/* We've been asked for more data than the backing device can provide; we're done. */
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 8e98527..eee0556 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -424,8 +424,11 @@ arm_init(
+ 
+ 
+ 	{
++#if ICELAND_VM16K && (ARM_PGSHIFT != 12 || __ARM_MIXED_PAGE_SIZE__ || !XNU_TARGET_OS_OSX)
++#error "Iceland VM16K needs a single 4 KiB translation granule and the macOS profile"
++#endif
+ 		/* Native non-Apple 4K builds expose the hardware page size at any RAM size. */
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ 		PAGE_SHIFT_CONST = ARM_PGSHIFT;
+ #else
+ 		/*
+@@ -448,7 +451,7 @@ arm_init(
+ 
+ #endif
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ 		page_shift_user32 = ARM_PGSHIFT;
+ #else
+ 		/* 32-bit apps always see 16KB page size */
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index caf4535..66d082f 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -160,7 +160,7 @@ commpage_populate(void)
+ #if __arm64__
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift_user32;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift_user32;
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
+ #else
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 6a7cdae..2f53849 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -8032,9 +8032,18 @@ pmap_adopt_outside_page(ppnum_t pn)
+ 			return kr;
+ 		}
+ 	}
++#if ICELAND_VM16K
++	for (unsigned int i = 0; i < PAGE_RATIO; i++) {
++		if (__improbable(ptep[i] != ARM_PTE_EMPTY)) {
++			panic("%s: aperture address %p+%u of page 0x%x is mapped: 0x%llx",
++			    __func__, (void *)va, i, pn, (unsigned long long)ptep[i]);
++		}
++	}
++#else
+ 	if (__improbable(*ptep != ARM_PTE_EMPTY)) {
+ 		panic("%s: aperture address %p of page 0x%x is mapped: 0x%llx", __func__, (void *)va, pn, (unsigned long long)*ptep);
+ 	}
++#endif
+ 	pt_entry_t pte = pa_to_pte(pa) | ARM_PTE_TYPE_VALID | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) |
+ 	    ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT) | ARM_PTE_AP(AP_RWNA) | ARM_PTE_NX | ARM_PTE_PNX;
+ #if __ARM_KERNEL_PROTECT__
+@@ -8043,7 +8052,18 @@ pmap_adopt_outside_page(ppnum_t pn)
+ 	write_pte_strong(ptep, pte);
+ 	/* The loader's map called the page free; a load the system refuses says it is another owner's. */
+ 	extern bool ml_memory_probe(vm_offset_t va);
+-	if (!ml_memory_probe(va)) {
++	bool probed = true;
++#if ICELAND_VM16K
++	for (unsigned int i = 0; i < PAGE_RATIO; i++) {
++		if (!ml_memory_probe(va + ((vm_offset_t)i << ARM_PGSHIFT))) {
++			probed = false;
++			break;
++		}
++	}
++#else
++	probed = ml_memory_probe(va);
++#endif
++	if (!probed) {
+ 		write_pte_strong(ptep, ARM_PTE_EMPTY);
+ 		flush_mmu_tlb_region(va, PAGE_SIZE);
+ 		return KERN_PROTECTION_FAILURE;
+@@ -11732,7 +11752,12 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ 	vm_map_address_t commpage_text_va = 0;
+ 
+ 	do {
++#if ICELAND_VM16K
++		/* Select a complete, naturally aligned VM page in this leaf table. */
++		int text_leaf_index = (random() % (num_ptes / PAGE_RATIO)) * PAGE_RATIO;
++#else
+ 		int text_leaf_index = random() % num_ptes;
++#endif
+ 
+ 		// Generate a VA for the commpage text within the same nesting block as
+ 		// the data comm page, with a new leaf index we've just generated.
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 6ceeed3..f9d6167 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -787,7 +787,7 @@ vm_shared_region_create(
+ 			csm_setup_nested_address_space(nested_pmap, base_address, size);
+ #endif /* CODE_SIGNING_MONITOR */
+ 			int vm_map_pageshift = PAGE_SHIFT;
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ 			vm_map_pageshift = FOURK_PAGE_SHIFT;
+ #else
+ 			if (is_64bit ||
+@@ -3587,7 +3587,7 @@ vm_shared_region_slide_page_v5(
+ 
+ 
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ /*
+  * A 4 KiB kernel pages a 16 KiB v5 slide page in four parts, each on its own. vaddr holds part `part` of the page and uservaddr is
+  * its user address; start is the offset (in the 16 KiB page) of the first rebase in this part. *next receives the offset of the
+diff --git a/osfmk/vm/vm_shared_region_internal.h b/osfmk/vm/vm_shared_region_internal.h
+index 5751d13..807d829 100644
+--- a/osfmk/vm/vm_shared_region_internal.h
++++ b/osfmk/vm/vm_shared_region_internal.h
+@@ -41,7 +41,7 @@ extern kern_return_t vm_shared_region_slide_page(
+ 	mach_vm_offset_t              uservaddr,
+ 	uint32_t                      pageIndex,
+ 	uint64_t                      jop_key);
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ /* One 4 KiB part of a 16 KiB v5 slide page; offsets count from the start of the 16 KiB page. */
+ #define VM_SR_PART_NONE 0xFFFFu
+ extern kern_return_t vm_shared_region_slide_part_v5(
+diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
+index 3982f1e..816b1c1 100644
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -320,7 +320,7 @@ typedef struct shared_region_pager {
+ #if __has_feature(ptrauth_calls)
+ 	uint64_t                srp_jop_key;        /* zero if used for arm64 */
+ #endif /* __has_feature(ptrauth_calls) */
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ 	uint16_t                *srp_part_starts;   /* 16 KiB slide pages: first rebase of each 4 KiB part, see shared_region_pager_slide_part() */
+ 	vm_size_t               srp_part_bytes;
+ #endif
+@@ -478,7 +478,7 @@ shared_region_pager_data_initialize(
+ 	return KERN_FAILURE;
+ }
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ #define SRP_PART_UNKNOWN 0xFFFEu
+ 
+ /* One source page of the shared cache, copied out (a part of a 16 KiB slide page that comes before the one being paged in). */
+@@ -901,7 +901,7 @@ retry_src_fault:
+ 		 * Process the original contents of the source page
+ 		 * into the destination page.
+ 		 */
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ 		if (slide_info_page_size > PAGE_SIZE) {
+ 			vm_object_offset_t offset_in_backing_object = offset + cur_offset + pager->srp_backing_offset;
+ 			bcopy((const char *)src_vaddr, (char *)dst_vaddr, PAGE_SIZE);
+@@ -1026,7 +1026,7 @@ retry_src_fault:
+ 			shared_region_pager_slid++;
+ 		}
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ part_done:
+ #endif
+ 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
+@@ -1229,7 +1229,7 @@ shared_region_pager_deallocate_internal(
+ 			pager->srp_slide_info = NULL;
+ 		}
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ 		if (pager->srp_part_starts != NULL) {
+ 			kfree_data(pager->srp_part_starts, pager->srp_part_bytes);
+ 			pager->srp_part_starts = NULL;
+@@ -1426,7 +1426,7 @@ shared_region_pager_create(
+ 	pager->srp_header.mo_control = MEMORY_OBJECT_CONTROL_NULL;
+ 	pager->srp_header.mo_last_unmap_ctid = 0;
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !ICELAND_VM16K
+ 	pager->srp_part_starts = NULL;
+ 	pager->srp_part_bytes = 0;
+ #endif
