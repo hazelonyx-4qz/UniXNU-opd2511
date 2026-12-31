@@ -16,6 +16,9 @@
 #include <stdint.h>
 #include <mach/boolean.h>
 #include <pexpert/pexpert.h>
+#include <IOKit/IOReturn.h>
+
+class IOService;
 
 extern "C" {
 
@@ -23,6 +26,24 @@ extern "C" {
 boolean_t (*arm64_platform_idle_enter_hook)(cpu_id_t cpu_id, boolean_t no_local_timer,
                                             boolean_t (*migrate_local_timers)(void)) = nullptr;
 void (*arm64_platform_idle_resume_hook)(cpu_id_t cpu_id) = nullptr;
+
+/* ArmCpu PSCI idle telemetry/hold hooks referenced (weak_import) by IcelandBatteryProbe /
+ * IcelandDwc3; this tree does not enable the PSCI idle path, so the counters stay zero
+ * and the hold request is a no-op. */
+volatile uint64_t armcpu_psci_idle_entries[8] = {};
+volatile uint32_t armcpu_psci_idle_fails[8] = {};
+volatile uint32_t armcpu_sleep_psci_depth = 0;
+volatile uint32_t armcpu_sleep_psci_entries = 0;
+void armcpu_psci_idle_hold(uint32_t bit, bool hold) { (void)bit; (void)hold; }
+
+/* ArmCpu::psciIdleEnter reads these display-state flags through weak_import. */
+volatile uint32_t native_external_display_active = 0;
+volatile uint32_t native_legacy_panel_off = 0;
+
+/* NativeGOPPresenter binds/delivers to NativeLegacyDisplay; absent on this board's
+ * legacy-display build, so keep them as no-ops (single-panel, no external display). */
+void native_legacy_gpu_bind(void *display, IOService *presenter) { (void)display; (void)presenter; }
+void native_legacy_gpu_delivered(void *display) { (void)display; }
 
 /* Optional sheng scheduler/GPU-power coordination hooks (absent providers -> conservative defaults). */
 volatile uint32_t sheng_system_sleeping = 0;
@@ -37,4 +58,16 @@ int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) { (void)cb; (void)c
 void sheng_dpu_vblank_arm(bool enable) { (void)enable; }
 uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }
 
+} /* extern "C" */
+
+/* Adreno740 multi-ring preemption restore: the A840 single-ring path never drives a
+ * ring switch, so the unresolved multi-ring entry is kept as an unsupported stub. */
+class NativeAdrenoRing {
+public:
+    IOReturn restorePreemptState(uint64_t (*now_us)(void *), void *clock_cookie, uint32_t timeout_us);
+};
+
+IOReturn NativeAdrenoRing::restorePreemptState(uint64_t (*now_us)(void *), void *clock_cookie, uint32_t timeout_us) {
+    (void)now_us; (void)clock_cookie; (void)timeout_us;
+    return kIOReturnUnsupported;
 }
