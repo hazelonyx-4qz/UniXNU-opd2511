@@ -131,6 +131,24 @@ jobs:
           ls -la device/patches/xnu-12377/ | head -8
           grep -c . device/patches/xnu-12377/series
 
+      - name: Overlay the OPD2511 Phase 6 device package fixes (compat headers, optional hooks, wifi/touch fixes)
+        run: |
+          set -euo pipefail
+          # Vendored compat headers (IOGraphicsTypes.h, HIDDriverKit/*) let NativeHidInput.cpp compile
+          # on Linux; IcelandOptionalCompat.cpp supplies weak platform hooks absent on this board;
+          # the wifi legacy-display json and KeyStore/Storage sources track the OPD2511 runtime.
+          cp -av device/device-overlay/. device/
+          for f in device/package/touch/compat/IOKit/graphics/IOGraphicsTypes.h \
+                   device/package/touch/compat/HIDDriverKit/IOHIDDevice.h \
+                   device/package/touch/compat/HIDDriverKit/IOHIDDeviceTypes.h \
+                   device/package/IcelandOptionalCompat.cpp; do
+            [ -f "$f" ] || { echo "::error::missing $f" >&2; exit 1; }
+            python3 -c "import sys; b=open(sys.argv[1],'rb').read(); assert b'\r' not in b, sys.argv[1]+' has CR'" "$f"
+          done
+          python3 -m py_compile device/package/touch/build_touch.py device/package/build-iceland-legacy-display.py
+          grep -n "compat_inc" device/package/touch/build_touch.py | head -3
+          grep -n "IcelandOptionalCompat" device/package/build-iceland-legacy-display.py | head -3
+
       - name: Check out shared Qualcomm drivers (UniXNU-sheng)
         uses: actions/checkout@v4
         with:
