@@ -19,6 +19,10 @@ on:
         description: "Run id of build-opd2511-linux.yml that produced the opd2511-linux-artifacts artifact"
         type: string
         default: "52917174855"
+      linux_repo:
+        description: "Repository (owner/name) holding that Linux run"
+        type: string
+        default: "hazelonyx-4qz/UniXNU-opd2511"
       core_ref:
         description: "UniXNU core branch/commit"
         type: string
@@ -201,12 +205,15 @@ jobs:
 
       - name: Download the Linux-built artifacts (kernel.macho, SILICIUM_UEFI.fd, hardware.dtb)
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Optional secret LINUX_ARTIFACT_TOKEN: a classic PAT (read access on the linux_repo).
+          # Needed only when this run belongs to a different account than linux_repo.
+          GH_TOKEN: ${{ secrets.LINUX_ARTIFACT_TOKEN || github.token }}
           LINUX_RUN_ID: ${{ inputs.linux_run_id }}
+          LINUX_REPO: ${{ inputs.linux_repo }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/linux-artifacts"
-          gh run download "$LINUX_RUN_ID" -R "${{ github.repository }}" -n opd2511-linux-artifacts --dir "$RUNNER_TEMP/linux-artifacts"
+          gh run download "$LINUX_RUN_ID" -R "$LINUX_REPO" -n opd2511-linux-artifacts --dir "$RUNNER_TEMP/linux-artifacts"
           ls -la "$RUNNER_TEMP/linux-artifacts"
           [ -f "$RUNNER_TEMP/linux-artifacts/kernel.macho" ] || { echo '::error::kernel.macho missing from the Linux artifacts' >&2; exit 1; }
           [ -f "$RUNNER_TEMP/linux-artifacts/SILICIUM_UEFI.fd" ] || { echo '::error::SILICIUM_UEFI.fd missing from the Linux artifacts' >&2; exit 1; }
