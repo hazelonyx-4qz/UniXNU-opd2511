@@ -265,7 +265,8 @@ int pFwGet(const char *path, const uint8_t **data, size_t *size) {
 }
 
 volatile uint32_t gScanDoneEvents = 0u;
-void onScanDone() {
+void onScanDone(int success) {
+    (void)success;
     __atomic_fetch_add(&gScanDoneEvents, 1u, __ATOMIC_RELEASE);
 }
 
@@ -424,7 +425,8 @@ void wifiWorker(void *arg, wait_result_t) {
     };
     static const struct nw_wifi_events ev = {
         onScanDone, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr /* rx_packet_ex: optional HW-checksum RX callback, unused on this board */
+        nullptr /* rx_packet_ex: optional HW-checksum RX callback, unused on this board */,
+        nullptr /* scan_cache_updated: optional held-BSS refresh callback, unused here */
     };
     nw_wifi_set_platform(&plat);
     nw_wifi_set_events(&ev);
